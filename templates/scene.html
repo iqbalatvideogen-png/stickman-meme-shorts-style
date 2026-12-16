@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stickman meme short sample</title>
+<!-- Scene HTML contract: ?aspect=16:9|9:16, ?capture=1 for renderer control.
+     window.__scene = {duration, fps, width, height, renderAt(t), ready, events, texts(t)}.
+     Pure Canvas2D, deterministic: every frame is a function of t (seeded mulberry32 only).
+     Original code written for this skill library. -->
+<style>html,body{margin:0;height:100%;background:#151515}body{display:flex;align-items:center;justify-content:center}canvas{display:block;max-width:100vw;max-height:100vh}</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+// ===== stick-core: shared deterministic helpers (original code) =====
+const Q = new URLSearchParams(location.search);
+const ASPECT = Q.get('aspect') === '9:16' ? '9:16' : '16:9';
+const PORTRAIT = ASPECT === '9:16';
+const W = PORTRAIT ? 1080 : 1920, H = PORTRAIT ? 1920 : 1080;
+const CAPTURE = Q.get('capture') === '1';
+const SAFE = PORTRAIT ? { x0: 72, x1: 1008, y0: 140, y1: 1700 } : { x0: 96, x1: 1824, y0: 72, y1: 988 };
+const cv = document.getElementById('stage');
+cv.width = W; cv.height = H;
+const ctx = cv.getContext('2d');
+let TEXTS = [];
+
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function rnd(seed) { return mulberry32((seed * 2654435761) >>> 0)(); }
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const lerp = (a, b, u) => a + (b - a) * u;
+const inv = (a, b, x) => clamp((x - a) / (b - a));
+const E = {
+  lin: u => u,
+  io: u => u < .5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2,
+  out: u => 1 - Math.pow(1 - u, 3),
+  in: u => u * u * u,
+  back: u => { const c = 1.9, c3 = c + 1; return 1 + c3 * Math.pow(u - 1, 3) + c * Math.pow(u - 1, 2); },
+  sine: u => .5 - .5 * Math.cos(Math.PI * u),
+};
+const seg = (t, t0, t1, e = E.io) => e(inv(t0, t1, t));
+// damped settle: 0 at dt=0, overshoots, rests at 1
+const spring = (dt, f = 13, d = 6) => dt <= 0 ? 0 : 1 - Math.exp(-d * dt) * Math.cos(f * dt);
+function mix(a, b, u) {
+  if (Array.isArray(a)) return a.map((x, i) => mix(x, b[i], u));
+  if (a && typeof a === 'object') { const o = {}; for (const k in a) o[k] = (b && k in b) ? mix(a[k], b[k], u) : a[k]; return o; }
+  if (typeof a === 'number') return lerp(a, b, u);
+  return u < .5 ? a : b;
+}
+// keyframe track: [[t, value, ease?], ...] -> f(t)
+function track(keys) {
+  return t => {
+    if (t <= keys[0][0]) return keys[0][1];
+    for (let i = 1; i < keys.length; i++) {
+      const [t1, v1, e] = keys[i];
+      if (t <= t1) { const [t0, v0] = keys[i - 1]; return mix(v0, v1, (e || E.io)(inv(t0, t1, t))); }
+    }
+    return keys[keys.length - 1][1];
+  };
+}
+// which shot is active: shots = [{t0,t1,...}]
+const shotAt = (shots, t) => shots.find(s => t >= s.t0 && t < s.t1) || shots[shots.length - 1];
+
+// ---- two-bone IK: never stretches a bone; unreachable targets clamp ----
+function ik2(ax, ay, tx, ty, l1, l2, bend) {
+  const dx = tx - ax, dy = ty - ay, d = Math.hypot(dx, dy) || 1e-6;
+  const dd = clamp(d, Math.abs(l1 - l2) + 1e-3, (l1 + l2) * .999);
+  const a = Math.atan2(dy, dx);
+  const A = Math.acos(clamp((l1 * l1 + dd * dd - l2 * l2) / (2 * l1 * dd), -1, 1));
+  const ang = a + bend * A;
+  return { jx: ax + Math.cos(ang) * l1, jy: ay + Math.sin(ang) * l1, ex: ax + Math.cos(a) * dd, ey: ay + Math.sin(a) * dd };
+}
+
+// ---- ink lines with stable seeded wobble ----
+function jitterPts(pts, seed, amp) {
+  if (!amp) return pts;
+  const r = mulberry32(seed | 0);
+  return pts.map(([x, y]) => [x + (r() - .5) * amp, y + (r() - .5) * amp]);
+}
+function smoothPath(c, pts) {
+  c.beginPath(); c.moveTo(pts[0][0], pts[0][1]);
+  if (pts.length === 2) { c.lineTo(pts[1][0], pts[1][1]); return; }
+  for (let i = 1; i < pts.length - 1; i++) {
+    const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
+    c.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+  }
+  const l = pts[pts.length - 1]; c.lineTo(l[0], l[1]);
+}
+function ink(c, pts, w, color, seed = 1, amp = 0) {
+  if (!pts || pts.length < 2 || polyLen(pts) < .5) return;
+  c.save(); c.lineCap = 'round'; c.lineJoin = 'round'; c.lineWidth = w; c.strokeStyle = color;
+  if (pts.length <= 4) pts = dense(pts, Math.max(4, w * 1.5));
+  smoothPath(c, jitterPts(pts, seed, amp)); c.stroke(); c.restore();
+}
+function subdiv(a, b, n) { const o = []; for (let i = 0; i <= n; i++) o.push([lerp(a[0], b[0], i / n), lerp(a[1], b[1], i / n)]); return o; }
+function arcPts(cx, cy, rx, ry, a0, a1, n = 24) {
+  const o = []; for (let i = 0; i <= n; i++) { const a = (a0 + (a1 - a0) * i / n) * Math.PI / 180; o.push([cx + Math.cos(a) * rx, cy + Math.sin(a) * ry]); } return o;
+}
+function polyLen(p) { let L = 0; for (let i = 1; i < p.length; i++) L += Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]); return L; }
+// prefix of a polyline by fraction u of its length
+function partial(p, u) {
+  if (u >= 1) return p; if (u <= 0) return [p[0], p[0]];
+  const L = polyLen(p) * u; let acc = 0; const o = [p[0]];
+  for (let i = 1; i < p.length; i++) {
+    const s = Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]);
+    if (acc + s >= L) { const k = (L - acc) / (s || 1); o.push([lerp(p[i - 1][0], p[i][0], k), lerp(p[i - 1][1], p[i][1], k)]); return o; }
+    acc += s; o.push(p[i]);
+  }
+  return o;
+}
+// densify a polyline so wobble reads organic
+function dense(p, step = 10) {
+  const o = [p[0]];
+  for (let i = 1; i < p.length; i++) {
+    const n = Math.max(1, Math.round(Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]) / step));
+    for (let k = 1; k <= n; k++) o.push([lerp(p[i - 1][0], p[i][0], k / n), lerp(p[i - 1][1], p[i][1], k / n)]);
+  }
+  return o;
+}
+
+// ---- monoline stroke lettering (caps, digits, punctuation). Cap height = 1 ----
+const A_ = arcPts;
+const GLY = {
+  'A': [.62, [[[0, 1], [.31, 0], [.62, 1]], [[.12, .64], [.5, .64]]]],
+  'B': [.6, [[[0, 1], [0, 0]], [[0, 0], [.3, 0], ...A_(.3, .24, .24, .24, -90, 90, 10), [0, .48]], [[0, .48], [.33, .48], ...A_(.33, .74, .26, .26, -90, 90, 10), [0, 1]]]],
+  'C': [.62, [A_(.36, .5, .34, .5, -42, -318, 22)]],
+  'D': [.62, [[[0, 0], [0, 1]], [[0, 0], [.2, 0], ...A_(.2, .5, .4, .5, -90, 90, 16), [0, 1]]]],
+  'E': [.54, [[[.54, 0], [0, 0], [0, 1], [.54, 1]], [[0, .5], [.42, .5]]]],
+  'F': [.52, [[[.52, 0], [0, 0], [0, 1]], [[0, .5], [.4, .5]]]],
+  'G': [.66, [A_(.35, .5, .34, .5, -40, -352, 22), [[.4, .58], [.68, .58], [.68, .96]]]],
+  'H': [.58, [[[0, 0], [0, 1]], [[.58, 0], [.58, 1]], [[0, .5], [.58, .5]]]],
+  'I': [.2, [[[.1, 0], [.1, 1]]]],
+  'J': [.5, [[[.48, 0], [.48, .7], ...A_(.26, .7, .22, .3, 0, 175, 10)]]],
+  'K': [.56, [[[0, 0], [0, 1]], [[.55, 0], [0, .62]], [[.18, .46], [.58, 1]]]],
+  'L': [.5, [[[0, 0], [0, 1], [.5, 1]]]],
+  'M': [.74, [[[0, 1], [0, 0], [.37, .64], [.74, 0], [.74, 1]]]],
+  'N': [.6, [[[0, 1], [0, 0], [.6, 1], [.6, 0]]]],
+  'O': [.72, [A_(.36, .5, .36, .5, -90, 270, 28)]],
+  'P': [.56, [[[0, 1], [0, 0], [.28, 0], ...A_(.28, .26, .26, .26, -90, 90, 10), [0, .52]]]],
+  'Q': [.72, [A_(.36, .5, .36, .5, -90, 270, 28), [[.44, .7], [.76, 1.05]]]],
+  'R': [.58, [[[0, 1], [0, 0], [.28, 0], ...A_(.28, .26, .26, .26, -90, 90, 10), [0, .52]], [[.24, .52], [.58, 1]]]],
+  'S': [.58, [[...A_(.3, .25, .27, .25, -25, -270, 12), ...A_(.3, .75, .29, .25, -90, 155, 12)]]],
+  'T': [.6, [[[0, 0], [.6, 0]], [[.3, 0], [.3, 1]]]],
+  'U': [.6, [[[0, 0], [0, .66], ...A_(.3, .66, .3, .34, 180, 0, 14), [.6, 0]]]],
+  'V': [.62, [[[0, 0], [.31, 1], [.62, 0]]]],
+  'W': [.86, [[[0, 0], [.2, 1], [.43, .32], [.66, 1], [.86, 0]]]],
+  'X': [.58, [[[0, 0], [.58, 1]], [[.58, 0], [0, 1]]]],
+  'Y': [.6, [[[0, 0], [.3, .5], [.6, 0]], [[.3, .5], [.3, 1]]]],
+  'Z': [.56, [[[0, 0], [.56, 0], [0, 1], [.56, 1]]]],
+  '0': [.56, [A_(.28, .5, .28, .5, -90, 270, 26)]],
+  '1': [.3, [[[.02, .2], [.24, 0], [.24, 1]]]],
+  '2': [.56, [[...A_(.28, .28, .27, .28, -165, 20, 12), [0, 1], [.58, 1]]]],
+  '3': [.56, [[...A_(.27, .25, .26, .24, -160, 90, 12), ...A_(.27, .74, .29, .26, -90, 160, 12)]]],
+  '4': [.6, [[[.44, 1], [.44, 0], [0, .68], [.62, .68]]]],
+  '5': [.56, [[[.54, 0], [.08, 0], [.05, .44], ...A_(.29, .68, .28, .32, -125, 150, 14)]]],
+  '6': [.56, [[[.46, 0], ...A_(.29, .69, .28, .31, -150, 210, 22)]]],
+  '7': [.56, [[[0, 0], [.58, 0], [.18, 1]]]],
+  '8': [.58, [A_(.29, .25, .23, .25, 90, 450, 18), A_(.29, .74, .29, .26, -90, 270, 20)]],
+  '9': [.56, [[...A_(.28, .3, .27, .3, 0, 360, 20), [.55, .3], [.46, 1]]]],
+  '.': [.08, [[[.04, .94], [.05, 1]]]],
+  ',': [.1, [[[.08, .9], [.02, 1.12]]]],
+  '!': [.08, [[[.04, 0], [.04, .68]], [[.04, .94], [.05, 1]]]],
+  '?': [.52, [[...A_(.26, .25, .25, .25, -170, 70, 12), [.26, .56], [.26, .72]], [[.26, .95], [.27, 1]]]],
+  '-': [.36, [[[0, .52], [.36, .52]]]],
+  ':': [.08, [[[.04, .3], [.05, .35]], [[.04, .94], [.05, 1]]]],
+  "'": [.06, [[[.03, 0], [.03, .24]]]],
+  '"': [.2, [[[.03, 0], [.03, .24]], [[.17, 0], [.17, .24]]]],
+  '<': [.48, [[[.48, .14], [0, .5], [.48, .86]]]],
+  '>': [.48, [[[0, .14], [.48, .5], [0, .86]]]],
+  '+': [.5, [[[0, .52], [.5, .52]], [[.25, .27], [.25, .77]]]],
+  '=': [.5, [[[0, .38], [.5, .38]], [[0, .66], [.5, .66]]]],
+  '/': [.46, [[[.46, 0], [0, 1]]]],
+  '%': [.66, [A_(.13, .16, .12, .15, 0, 360, 12), [[.62, 0], [.04, 1]], A_(.53, .84, .12, .15, 0, 360, 12)]],
+  '$': [.56, [[...A_(.29, .3, .26, .2, -20, -270, 10), ...A_(.29, .7, .27, .2, -90, 160, 10)], [[.29, -.06], [.29, 1.06]]]],
+  '#': [.6, [[[.2, 0], [.12, 1]], [[.48, 0], [.4, 1]], [[0, .34], [.6, .34]], [[0, .66], [.6, .66]]]],
+  '(': [.2, [A_(.4, .5, .36, .56, -150, -210, 10)]],
+  ')': [.2, [A_(-.2, .5, .36, .56, -30, 30, 10)]],
+  ' ': [.34, []],
+};
+// layout returns strokes in pixel space; x,y = top-left of caps
+function layoutText(str, x, y, cap, o = {}) {
+  const tr = o.track ?? .2, sx = o.sx ?? 1, seed = o.seed ?? 7;
+  const s = String(str).toUpperCase();
+  let w = 0; for (const ch of s) w += ((GLY[ch] || GLY['?'])[0] + tr) * cap * sx; w -= tr * cap * sx;
+  let x0 = o.align === 'center' ? x - w / 2 : o.align === 'right' ? x - w : x;
+  const strokes = []; let gi = 0;
+  for (const ch of s) {
+    const g = GLY[ch] || GLY['?'];
+    const r = mulberry32(seed * 131 + gi * 17);
+    const dy = (r() - .5) * cap * (o.bounce ?? .06), rot = (r() - .5) * (o.tilt ?? .06);
+    const cx = x0 + g[0] * cap * sx / 2, cy = y + cap / 2;
+    for (const st of g[1]) {
+      const pts = st.map(([px, py]) => {
+        let X = x0 + px * cap * sx, Y = y + py * cap + dy;
+        const ddx = X - cx, ddy = Y - cy;
+        return [cx + ddx * Math.cos(rot) - ddy * Math.sin(rot), cy + ddx * Math.sin(rot) + ddy * Math.cos(rot)];
+      });
+      strokes.push({ pts: jitterPts(dense(pts, Math.max(3, cap / 7)), seed * 977 + strokes.length, cap * (o.wob ?? .025)), gi });
+    }
+    x0 += (g[0] + tr) * cap * sx; gi++;
+  }
+  return { strokes, w, h: cap, x: o.align === 'center' ? x - w / 2 : o.align === 'right' ? x - w : x, y };
+}
+// draw lettering; prog in [0,1] draws strokes in order (pen order). Returns {tip, box}
+function letters(c, str, x, y, cap, o = {}) {
+  const L = layoutText(str, x, y, cap, o);
+  const lw = o.lw ?? cap * .12, col = o.color ?? '#1b1b1b';
+  const prog = o.prog ?? 1;
+  const lens = L.strokes.map(s => polyLen(s.pts) + cap * .25);
+  const total = lens.reduce((a, b) => a + b, 0);
+  let budget = prog * total, tip = null;
+  const draw = (pass) => {
+    let b = budget;
+    for (let i = 0; i < L.strokes.length && b > 0; i++) {
+      const u = clamp(b / lens[i]); const p = partial(L.strokes[i].pts, u);
+      if (pass === 'shadow' && o.shadow) { c.save(); c.translate(o.shadow.dx, o.shadow.dy); ink(c, p, lw + (o.outline ? o.outline.lw * 2 : 0), o.shadow.color); c.restore(); }
+      if (pass === 'outline' && o.outline) ink(c, p, lw + o.outline.lw * 2, o.outline.color);
+      if (pass === 'fill') { ink(c, p, lw, col); if (u < 1) tip = p[p.length - 1]; }
+      b -= lens[i];
+    }
+  };
+  c.save(); if (o.alpha !== undefined) c.globalAlpha = o.alpha;
+  if (o.shadow) draw('shadow'); if (o.outline) draw('outline'); draw('fill');
+  c.restore();
+  if (prog > 0) TEXTS.push({ text: String(str), x: L.x, y: L.y, w: L.w, h: L.h });
+  return { tip: tip || (L.strokes.length ? L.strokes[L.strokes.length - 1].pts.slice(-1)[0] : [x, y]), box: L };
+}
+const textWidth = (str, cap, o = {}) => layoutText(str, 0, 0, cap, o).w;
+
+// ---- stick-figure rig ----
+// units: torso 1.0; hands/feet given relative to hip in units, +x = facing direction
+const POSE = {
+  stand: { lean: 0, lh: [-.16, .14], rh: [.16, .14], lf: [-.16, 1.16], rf: [.16, 1.16], tilt: 0 },
+  point: { lean: -.04, lh: [-.14, .12], rh: [1.05, -.95], lf: [-.2, 1.16], rf: [.18, 1.16], tilt: -.05 },
+  present: { lean: -.06, lh: [-.15, .1], rh: [.85, -.35], lf: [-.2, 1.16], rf: [.2, 1.16], tilt: -.08 },
+  shrug: { lean: 0, lh: [-.62, -.72], rh: [.62, -.72], lf: [-.18, 1.16], rf: [.18, 1.16], tilt: .12 },
+  cheer: { lean: -.05, lh: [-.5, -1.75], rh: [.5, -1.75], lf: [-.3, 1.14], rf: [.3, 1.14], tilt: -.1 },
+  panic: { lean: -.12, lh: [-.35, -1.5], rh: [.42, -1.62], lf: [-.42, 1.12], rf: [.36, 1.14], tilt: .1 },
+  think: { lean: .02, lh: [.12, -.3], rh: [.2, -1.18], lf: [-.14, 1.16], rf: [.2, 1.16], tilt: .14 },
+  slump: { lean: .32, lh: [.25, .35], rh: [.38, .4], lf: [-.12, 1.16], rf: [.22, 1.16], tilt: .3 },
+  type: { lean: .14, lh: [.62, -.22], rh: [.82, -.2], lf: [.55, .55], rf: [.7, .6], tilt: .1 },
+  sit: { lean: -.02, lh: [.3, -.05], rh: [.45, -.02], lf: [.6, .62], rf: [.74, .64], tilt: 0 },
+  push: { lean: .42, lh: [.8, -.55], rh: [.78, -.42], lf: [-.62, 1.06], rf: [.22, 1.16], tilt: .1 },
+  hold: { lean: 0, lh: [.42, -.38], rh: [.6, -.4], lf: [-.18, 1.16], rf: [.18, 1.16], tilt: 0 },
+  wave: { lean: 0, lh: [-.15, .12], rh: [.55, -1.45], lf: [-.18, 1.16], rf: [.18, 1.16], tilt: -.08 },
+  crouch: { lean: .3, lh: [.45, .2], rh: [.6, .15], lf: [-.35, .7], rf: [.35, .72], tilt: 0, drop: .38 },
+  facepalm: { lean: .08, lh: [-.1, .12], rh: [.2, -1.36], lf: [-.16, 1.16], rf: [.16, 1.16], tilt: .25 },
+};
+function poseMix(a, b, u) { return mix(POSE[a] || a, POSE[b] || b, u); }
+
+// procedural walk/run (feet never slide when hip moves at speed = stride/period)
+function gait(phase, o = {}) {
+  const S = o.stride ?? .7, lift = o.lift ?? .22, arm = o.arm ?? .38, run = o.run ?? 0;
+  const foot = (off) => {
+    const p = ((phase + off) % 1 + 1) % 1;
+    if (p < .5) return [lerp(S / 2, -S / 2, p / .5), 1.16];
+    const u = (p - .5) / .5; return [lerp(-S / 2, S / 2, E.sine(u)), 1.16 - lift * Math.sin(Math.PI * u)];
+  };
+  const sw = Math.sin(phase * Math.PI * 2);
+  return {
+    lean: .06 + run * .22, tilt: .02 + run * .05,
+    lf: foot(0), rf: foot(.5),
+    lh: [sw * arm * (1 + run), .08 - run * .45 - Math.abs(sw) * .05 * (1 + run)],
+    rh: [-sw * arm * (1 + run), .08 - run * .45 - Math.abs(sw) * .05 * (1 + run)],
+    bob: -Math.abs(Math.cos(phase * Math.PI * 2)) * .05 * (1 + run),
+  };
+}
+
+// fig: {x,y (ground contact under hip), s (px per unit), dir, pose, face, ink, lw, headR, headFill, bodyColor, hand:'dot'|'glove'|'none', props}
+function drawFigure(c, f) {
+  const s = f.s, d = f.dir || 1, P = f.pose, col = f.ink || '#1b1b1b', lw = f.lw || s * .07;
+  const bodyCol = f.bodyColor || col;
+  const hipY = f.y - 1.16 * s + ((P.drop || 0) + (P.bob || 0)) * s;
+  const hip = [f.x, hipY];
+  const lean = P.lean || 0;
+  const neck = [hip[0] + Math.sin(lean) * d * s, hip[1] - Math.cos(lean) * s];
+  const sh = [lerp(hip[0], neck[0], .9), lerp(hip[1], neck[1], .9)];
+  const hr = (f.headR || .3) * s;
+  const tilt = (P.tilt || 0) + lean * .5;
+  const head = [neck[0] + Math.sin(tilt) * d * (hr + s * .05), neck[1] - Math.cos(tilt) * (hr + s * .05)];
+  const W2 = (p) => [hip[0] + p[0] * d * s, hip[1] + p[1] * s];
+  const seed = f.seed || 3, amp = f.wobble ?? 0;
+  const out = { hip, neck, head, hr, hands: {}, feet: {} };
+  const limb = (from, tgt, l1, l2, bend, key, isLeg) => {
+    const T = W2(tgt); const r = ik2(from[0], from[1], T[0], T[1], l1 * s, l2 * s, bend * d);
+    ink(c, [from, [r.jx, r.jy], [r.ex, r.ey]], lw, bodyCol, seed + key.length * 7, amp);
+    (isLeg ? out.feet : out.hands)[key] = [r.ex, r.ey]; return r;
+  };
+  // legs (knees bend forward), torso, arms (elbows bend back/down)
+  limb(hip, P.lf, .6, .6, -1, 'l', true);
+  limb(hip, P.rf, .6, .6, -1, 'r', true);
+  ink(c, [hip, [lerp(hip[0], neck[0], .5) + (f.curve || 0) * s, lerp(hip[1], neck[1], .5)], neck], lw, bodyCol, seed + 11, amp);
+  limb(sh, P.lh, .56, .52, 1, 'l', false);
+  limb(sh, P.rh, .56, .52, 1, 'r', false);
+  // feet & hands
+  for (const k of ['l', 'r']) {
+    const p = out.feet[k];
+    if (f.feet !== 'none') { c.save(); c.fillStyle = bodyCol; c.beginPath(); c.ellipse(p[0] + d * s * .06, p[1], s * .1, s * .045, 0, 0, Math.PI * 2); c.fill(); c.restore(); }
+    const h = out.hands[k];
+    if (f.hand === 'glove') { c.save(); c.fillStyle = f.gloveFill || '#fff'; c.strokeStyle = col; c.lineWidth = lw * .55; c.beginPath(); c.arc(h[0], h[1], s * .1, 0, Math.PI * 2); c.fill(); c.stroke(); c.restore(); }
+    else if (f.hand !== 'none') { c.save(); c.fillStyle = bodyCol; c.beginPath(); c.ellipse(h[0], h[1], s * .065, s * .05, 0, 0, Math.PI * 2); c.fill(); c.restore(); }
+  }
+  // head
+  c.save();
+  c.fillStyle = f.headFill || '#fff'; c.strokeStyle = col; c.lineWidth = f.headLw || lw;
+  c.beginPath(); c.ellipse(head[0], head[1], hr, hr * (f.headSquash || 1), 0, 0, Math.PI * 2); c.fill(); c.stroke();
+  c.restore();
+  if (f.decor) f.decor(c, out, f);
+  if (f.face !== null) drawFace(c, head[0], head[1], hr, d, f.face || {}, col);
+  return out;
+}
+// face: {look:[x,y], eyes:'dot'|'wide'|'squint'|'closed'|'x', brow:-1..1 (angry->worried), mouth:'flat'|'smile'|'grin'|'frown'|'o'|'open'|'wavy'|'teeth', open:0..1, blush, sweat, tear}
+function drawFace(c, x, y, r, d, F, col) {
+  const lk = F.look || [0, 0], side = F.side ?? .35; // side: 0 front .. 1 profile
+  const ex = r * .34, ey = -r * .12, cx = x + d * r * side * .45 + lk[0] * r * .12, cy = y + lk[1] * r * .1;
+  const eyeW = r * (F.eyeSize || .1);
+  c.save(); c.fillStyle = col; c.strokeStyle = col; c.lineCap = 'round'; c.lineWidth = Math.max(2, r * .07);
+  const eyes = [[cx - ex * (1 - side * .5), cy + ey], [cx + ex * (1 - side * .3), cy + ey]];
+  for (const [i, [qx, qy]] of eyes.entries()) {
+    const kind = F.eyes || 'dot';
+    if (kind === 'closed') { c.beginPath(); c.arc(qx, qy, eyeW * 1.2, .15 * Math.PI, .85 * Math.PI); c.stroke(); }
+    else if (kind === 'x') { const k = eyeW; c.beginPath(); c.moveTo(qx - k, qy - k); c.lineTo(qx + k, qy + k); c.moveTo(qx + k, qy - k); c.lineTo(qx - k, qy + k); c.stroke(); }
+    else if (kind === 'wide') { c.save(); c.fillStyle = '#fff'; c.beginPath(); c.ellipse(qx, qy, eyeW * 2.1, eyeW * 2.6, 0, 0, Math.PI * 2); c.fill(); c.stroke(); c.restore(); c.beginPath(); c.arc(qx + lk[0] * eyeW, qy + lk[1] * eyeW, eyeW * .8, 0, Math.PI * 2); c.fill(); }
+    else if (kind === 'squint') { c.beginPath(); c.moveTo(qx - eyeW * 1.4, qy); c.lineTo(qx + eyeW * 1.4, qy + (i ? -1 : 1) * eyeW * .3); c.stroke(); }
+    else { c.beginPath(); c.ellipse(qx, qy, eyeW * .85, eyeW * 1.25, 0, 0, Math.PI * 2); c.fill(); }
+  }
+  if (F.brow !== undefined) {
+    const b = F.brow; // -1 angry (inner down), +1 worried (inner up)
+    for (const [i, [qx, qy]] of eyes.entries()) {
+      const sgn = i ? 1 : -1, by = qy - eyeW * 3.2;
+      c.beginPath(); c.moveTo(qx + sgn * eyeW * 1.9, by - b * -eyeW * .2); c.lineTo(qx - sgn * eyeW * 1.2, by + b * -eyeW * 1.4 + (F.raise || 0) * -eyeW * 2); c.stroke();
+    }
+  }
+  const mx = cx + d * r * side * .1, my = y + r * .38, mw = r * .3, op = F.open ?? 0;
+  const m = F.mouth || 'flat';
+  c.lineWidth = Math.max(2, r * .07);
+  if (op > .05 || m === 'open' || m === 'o') {
+    const oh = r * (m === 'o' ? .16 : .06 + .26 * Math.max(op, m === 'open' ? .7 : 0));
+    const ow = m === 'o' ? r * .12 : mw * (.7 + .3 * op);
+    c.beginPath(); c.ellipse(mx, my + oh * .3, ow, oh, 0, 0, Math.PI * 2); c.fillStyle = F.mouthFill || '#3a1816'; c.fill(); c.stroke();
+    if (oh > r * .12 && F.tongue !== false) { c.fillStyle = '#e0605a'; c.beginPath(); c.ellipse(mx, my + oh * .85, ow * .55, oh * .3, 0, Math.PI, 0); c.fill(); }
+  } else if (m === 'smile' || m === 'grin') {
+    c.beginPath(); c.arc(mx, my - mw * .7, mw * (m === 'grin' ? 1.15 : .9), .2 * Math.PI, .8 * Math.PI); if (m === 'grin') { c.closePath(); c.fillStyle = '#fff'; c.fill(); } c.stroke();
+  } else if (m === 'frown') {
+    c.beginPath(); c.arc(mx, my + mw * .9, mw * .8, 1.22 * Math.PI, 1.78 * Math.PI); c.stroke();
+  } else if (m === 'wavy') {
+    c.beginPath(); for (let i = 0; i <= 12; i++) { const u = i / 12; c.lineTo(mx - mw + 2 * mw * u, my + Math.sin(u * Math.PI * 3) * r * .05); } c.stroke();
+  } else if (m === 'teeth') {
+    c.save(); c.fillStyle = '#fff'; c.beginPath(); c.rect(mx - mw, my - r * .06, mw * 2, r * .14); c.fill(); c.stroke(); c.beginPath(); c.moveTo(mx - mw, my + r * .01); c.lineTo(mx + mw, my + r * .01); c.stroke(); c.restore();
+  } else { c.beginPath(); c.moveTo(mx - mw * .8, my); c.lineTo(mx + mw * .8, my); c.stroke(); }
+  if (F.sweat) { c.fillStyle = '#7fc4ec'; c.beginPath(); const sx = x - d * r * .95, sy = y - r * .35; c.moveTo(sx, sy - r * .2); c.quadraticCurveTo(sx + r * .12, sy + r * .05, sx, sy + r * .07); c.quadraticCurveTo(sx - r * .12, sy + r * .05, sx, sy - r * .2); c.fill(); }
+  if (F.blush) { c.fillStyle = 'rgba(232,90,80,.35)'; for (const [qx, qy] of eyes) { c.beginPath(); c.ellipse(qx, qy + r * .3, r * .13, r * .07, 0, 0, Math.PI * 2); c.fill(); } }
+  c.restore();
+}
+
+// arrow with hand-drawn head, drawn to fraction u
+function arrow(c, pts, u, w, col, seed = 5) {
+  const p = partial(dense(pts, 8), u); ink(c, p, w, col, seed, w * .25);
+  if (u > .97 && p.length > 1) {
+    const a = p[p.length - 1], b = p[Math.max(0, p.length - 4)], ang = Math.atan2(a[1] - b[1], a[0] - b[0]), k = w * 4.2;
+    ink(c, [[a[0] - Math.cos(ang - .5) * k, a[1] - Math.sin(ang - .5) * k], a, [a[0] - Math.cos(ang + .5) * k, a[1] - Math.sin(ang + .5) * k]], w, col);
+  }
+}
+function curve(p0, p1, bend, n = 24) { // quadratic arc from p0 to p1, bend = perpendicular offset fraction
+  const mx = (p0[0] + p1[0]) / 2, my = (p0[1] + p1[1]) / 2, dx = p1[0] - p0[0], dy = p1[1] - p0[1];
+  const cx = mx - dy * bend, cy = my + dx * bend, o = [];
+  for (let i = 0; i <= n; i++) { const u = i / n; o.push([(1 - u) * (1 - u) * p0[0] + 2 * u * (1 - u) * cx + u * u * p1[0], (1 - u) * (1 - u) * p0[1] + 2 * u * (1 - u) * cy + u * u * p1[1]]); }
+  return o;
+}
+function grainCanvas(w, h, seed, alpha = .05, dark = true) {
+  const g = document.createElement('canvas'); g.width = w; g.height = h; const gc = g.getContext('2d');
+  const r = mulberry32(seed); const img = gc.createImageData(w, h);
+  for (let i = 0; i < img.data.length; i += 4) { const v = dark ? 0 : 255; img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = r() * 255 * alpha; }
+  gc.putImageData(img, 0, 0); return g;
+}
+
+function boot(S) {
+  const scene = {
+    duration: S.duration, fps: S.fps || 30, width: W, height: H,
+    renderAt(t) { TEXTS = []; t = clamp(t, 0, S.duration - 1e-6); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; S.render(t); },
+    events: S.events || [],
+    texts(t) { this.renderAt(t); return TEXTS.slice(); },
+    ready: S.ready || (document.fonts ? document.fonts.ready.then(() => true) : Promise.resolve(true)),
+  };
+  if (S.extra) Object.assign(scene, S.extra);
+  window.__scene = scene;
+  if (!CAPTURE) {
+    let t0 = null;
+    const loop = ts => { if (t0 === null) t0 = ts; scene.renderAt(((ts - t0) / 1000) % S.duration); requestAnimationFrame(loop); };
+    requestAnimationFrame(loop);
+  } else scene.renderAt(0);
+}
+// ===== end stick-core =====
+
+// ===== stickman-meme-shorts-style sample: "The 1 AM fridge check" (12.5 s, 9:16 first) =====
+const PAL = { ink: '#1A1418', skin: '#F6E7D3', wallA: '#3D3557', wallB: '#5B4C78', floor: '#2A2438', tile: '#352E47', fridge: '#E8ECEF', fridgeSh: '#C7CED6', light: '#D9F6FF', card: '#FFD23F', red: '#E8473C', lemon: '#F4D03F', mustard: '#E3A81B', leaf: '#7DBE5A', white: '#FFFFFF' };
+const DUR = 12.5;
+// world layout (camera moves through this space)
+const WL = PORTRAIT ? { floorY: 1500, fridgeX: 640, fridgeW: 380, fridgeH: 900, figStart: 250, figAt: 440, s: 240, lamp: [250, 420], win: [120, 520, 300, 360] }
+  : { floorY: 990, fridgeX: 1180, fridgeW: 300, fridgeH: 640, figStart: 420, figAt: 980, s: 165, lamp: [520, 360], win: [300, 400, 320, 230] };
+const SHOTS = [
+  { id: 'wide', t0: 0, t1: 1.4, cap: 'ME AT 1 AM:', z: [1, 1.12], c: 'wide' },
+  { id: 'walk', t0: 1.4, t1: 2.6, cap: '"NOT HUNGRY"', z: [1.15, 1.15], c: 'track' },
+  { id: 'open', t0: 2.6, t1: 3.6, cap: 'SOMETHING NEW?', z: [1, 1.55], c: 'face' },
+  { id: 'inside', t0: 3.6, t1: 4.6, cap: 'SAME 3 THINGS', z: [1.08, 1], c: 'pov' },
+  { id: 'stare', t0: 4.6, t1: 5.6, cap: '', z: [1.9, 2.05], c: 'face' },
+  { id: 'close', t0: 5.6, t1: 6.4, cap: 'FINE.', z: [1.6, .95], c: 'wide' },
+  { id: 'card', t0: 6.4, t1: 7.4, cap: '', z: [1, 1], c: 'card' },
+  { id: 'open2', t0: 7.4, t1: 8.6, cap: 'JUST CHECKING AGAIN', z: [1, 1.6], c: 'face' },
+  { id: 'inside2', t0: 8.6, t1: 9.6, cap: 'STILL 3 THINGS', z: [1, 1.12], c: 'pov' },
+  { id: 'xcu', t0: 9.6, t1: 10.9, cap: '', z: [2.3, 2.6], c: 'eyes' },
+  { id: 'end', t0: 10.9, t1: 12.5, cap: 'DINNER.', z: [1.7, 1.05], c: 'wide' },
+];
+function camFor(sh, t) {
+  const dt = t - sh.t0, z = sh.z[0] + (sh.z[1] - sh.z[0]) * spring(dt, 10, 6.5);
+  const fy = WL.floorY - WL.s * 2.7;
+  const face = [figX(t) + (PORTRAIT ? 30 : 40), fy];
+  const wide = [W / 2, H / 2 + (PORTRAIT ? 40 : 90)];
+  let c = wide;
+  if (sh.c === 'track') c = [lerp(figX(t), W / 2, .55), H / 2];
+  if (sh.c === 'face' || sh.c === 'eyes') c = [lerp(wide[0], face[0], clamp((z - 1) * 1.6)), lerp(wide[1], face[1] + (sh.c === 'eyes' ? -20 : 40), clamp((z - 1) * 1.6))];
+  if (sh.id === 'end') c = [lerp(face[0], wide[0], clamp((1.7 - z) / .65)), lerp(face[1], wide[1], clamp((1.7 - z) / .65))];
+  return { z, c };
+}
+function figX(t) { return t < 1.4 ? WL.figStart : t < 2.6 ? lerp(WL.figStart, WL.figAt, E.io(inv(1.4, 2.5, t))) : WL.figAt; }
+function doorOpen(t) { return t < 2.75 ? 0 : t < 5.6 ? E.back(inv(2.75, 3.05, t)) : t < 7.4 ? 1 - E.in(inv(5.6, 5.8, t)) : t < 7.55 ? 0 : t < 10.9 ? E.back(inv(7.55, 7.8, t)) : 1; }
+
+function room(t) {
+  const g = ctx.createLinearGradient(0, 0, 0, WL.floorY); g.addColorStop(0, PAL.wallA); g.addColorStop(1, PAL.wallB);
+  ctx.fillStyle = g; ctx.fillRect(-W, -H, W * 3, WL.floorY + H);
+  ctx.fillStyle = PAL.floor; ctx.fillRect(-W, WL.floorY, W * 3, H * 2);
+  for (let i = -20; i < 40; i++) { ctx.strokeStyle = PAL.tile; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(i * 120, WL.floorY); ctx.lineTo(i * 120 + (i * 120 - W / 2) * .6, H * 1.5); ctx.stroke(); }
+  const [wx, wy, ww, wh] = WL.win; // night window with moon
+  ctx.fillStyle = '#1C2340'; ctx.fillRect(wx, wy, ww, wh); ctx.fillStyle = '#F3EBC8'; ctx.beginPath(); ctx.arc(wx + ww * .7, wy + wh * .3, 26, 0, 7); ctx.fill();
+  ctx.strokeStyle = PAL.ink; ctx.lineWidth = 8; ctx.strokeRect(wx, wy, ww, wh); ctx.beginPath(); ctx.moveTo(wx + ww / 2, wy); ctx.lineTo(wx + ww / 2, wy + wh); ctx.stroke();
+  // soft lamp pool
+  const [lx, ly] = WL.lamp; const rg = ctx.createRadialGradient(lx, ly, 10, lx, ly, 520); rg.addColorStop(0, 'rgba(255,214,150,.35)'); rg.addColorStop(1, 'rgba(255,214,150,0)'); ctx.fillStyle = rg; ctx.fillRect(lx - 520, ly - 520, 1040, 1040);
+}
+function fridge(t) {
+  const x = WL.fridgeX, w = WL.fridgeW, h = WL.fridgeH, y = WL.floorY - h, o = doorOpen(t);
+  if (o > 0) { // inner glow + light cone on the floor
+    ctx.fillStyle = PAL.light; ctx.fillRect(x, y, w, h);
+    const lg = ctx.createRadialGradient(x + w / 2, y + h / 2, 40, x, y + h / 2, w * 2.6); lg.addColorStop(0, `rgba(217,246,255,${.55 * o})`); lg.addColorStop(1, 'rgba(217,246,255,0)');
+    ctx.fillStyle = lg; ctx.fillRect(x - w * 3, y - 200, w * 4, h + 600);
+    ctx.strokeStyle = '#9FC9D6'; ctx.lineWidth = 6; for (let k = 1; k < 4; k++) { ctx.beginPath(); ctx.moveTo(x + 12, y + h * k / 4); ctx.lineTo(x + w - 12, y + h * k / 4); ctx.stroke(); }
+  }
+  ctx.fillStyle = PAL.fridgeSh; ctx.fillRect(x + w, y + 20, 24, h - 20);
+  // door swings toward camera (left hinge): width shrinks, then flips to the left
+  const dw = w * Math.cos(o * Math.PI * .52), dx = o < .5 ? x : x - Math.abs(dw) * 0;
+  ctx.save();
+  ctx.fillStyle = PAL.fridge; ctx.strokeStyle = PAL.ink; ctx.lineWidth = 9;
+  const doorX = x, doorW = dw;
+  ctx.beginPath(); ctx.roundRect(Math.min(doorX, doorX + doorW), y, Math.abs(doorW) || 1, h, 22); ctx.fill(); ctx.stroke();
+  if (o < .9) { ctx.beginPath(); ctx.moveTo(doorX + doorW * .12, y + h * .38); ctx.lineTo(doorX + doorW * .12, y + h * .55); ctx.lineWidth = 12; ctx.stroke(); ctx.lineWidth = 9; ctx.beginPath(); ctx.moveTo(doorX, y + h * .32); ctx.lineTo(doorX + doorW, y + h * .32); ctx.stroke(); }
+  ctx.restore();
+  ctx.strokeStyle = PAL.ink; ctx.lineWidth = 9; ctx.strokeRect(x, y, w, h);
+}
+function hair(c, o) { const [x, y] = o.head, r = o.hr; ink(c, [[x - r * .2, y - r * .98], [x - r * .05, y - r * 1.25], [x + r * .1, y - r * 1.0]], r * .07, PAL.ink); ink(c, [[x + r * .15, y - r * .96], [x + r * .35, y - r * 1.18]], r * .07, PAL.ink); }
+function character(t, sh) {
+  const s = WL.s, x = figX(t), walking = t >= 1.4 && t < 2.5;
+  let pose = POSE.stand, face = { eyes: 'dot', mouth: 'flat', side: .25, eyeSize: .11 };
+  if (walking) pose = gait((t - 1.4) * 1.9, { stride: .6, lift: .2 });
+  if (sh.id === 'wide') { pose = mix(POSE.stand, POSE.shrug, seg(t, .5, .9, E.back)); face = { ...face, mouth: 'smile', brow: .3, look: [-.5, 0] }; }
+  if (sh.id === 'open' || sh.id === 'open2') { pose = mix(POSE.stand, { ...POSE.hold, rh: [.95, -.6], lh: [-.2, .1] }, seg(t, sh.t0, sh.t0 + .2)); face = { ...face, eyes: 'wide', mouth: 'o', brow: .6, raise: 1, look: [1, 0], eyeSize: .13 }; }
+  if (sh.id === 'stare') face = { eyes: 'dot', mouth: 'flat', brow: 0, look: [1, 0], side: .25, eyeSize: .09 };
+  if (sh.id === 'close') { pose = mix({ ...POSE.hold, rh: [.95, -.6] }, POSE.slump, seg(t, 5.7, 6.1)); face = { eyes: 'closed', mouth: 'frown', brow: .4, side: .25 }; }
+  if (sh.id === 'xcu') face = { eyes: 'squint', mouth: 'flat', brow: -1, look: [1, 0], side: .25, eyeSize: .12 };
+  if (sh.id === 'end') { pose = { ...POSE.hold, lh: [.45, -.75], rh: [.62, -1.25], tilt: .1 }; face = { eyes: 'closed', mouth: 'grin', blush: true, side: .25 }; }
+  // speaking-free meme: the head carries the acting; slight squash on cuts
+  const squash = 1 - .06 * Math.exp(-12 * (t - sh.t0));
+  const out = drawFigure(ctx, { x, y: WL.floorY, s, dir: 1, headR: .62, headSquash: squash, pose, face, ink: PAL.ink, lw: s * .055, headLw: s * .045, headFill: PAL.skin, seed: 4, decor: hair });
+  if (sh.id === 'end') mustardJar(out.hands.r[0] + 10, out.hands.r[1] - 10, .9, true);
+  // fridge light on the face
+  const o = doorOpen(t);
+  if (o > 0 && sh.id !== 'end') { ctx.save(); ctx.globalCompositeOperation = 'soft-light'; ctx.fillStyle = `rgba(190,240,255,${.7 * o})`; ctx.beginPath(); ctx.arc(out.head[0], out.head[1], out.hr, 0, 7); ctx.fill(); ctx.restore(); }
+}
+function mustardJar(x, y, k, spoon) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(k, k);
+  ctx.fillStyle = PAL.mustard; ctx.strokeStyle = PAL.ink; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.roundRect(-45, -60, 90, 120, 16); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = PAL.red; ctx.beginPath(); ctx.roundRect(-40, -84, 80, 28, 8); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#FFF6D6'; ctx.fillRect(-32, -20, 64, 40); ctx.strokeRect(-32, -20, 64, 40);
+  if (spoon) { ctx.lineWidth = 9; ctx.beginPath(); ctx.moveTo(10, -60); ctx.lineTo(40, -150); ctx.stroke(); ctx.fillStyle = '#C9CED6'; ctx.beginPath(); ctx.ellipse(44, -160, 16, 22, .3, 0, 7); ctx.fill(); ctx.stroke(); }
+  ctx.restore();
+}
+function inside(t, sh) { // POV from inside the fridge: three sad items
+  ctx.fillStyle = PAL.light; ctx.fillRect(0, 0, W, H);
+  const vg = ctx.createRadialGradient(W / 2, H / 2, H * .2, W / 2, H / 2, H * .8); vg.addColorStop(0, 'rgba(255,255,255,0)'); vg.addColorStop(1, 'rgba(80,140,170,.45)'); ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  const shelfY = PORTRAIT ? [700, 1150] : [430, 760];
+  ctx.strokeStyle = '#8FBACB'; ctx.lineWidth = 14; for (const y of shelfY) { ctx.beginPath(); ctx.moveTo(-10, y); ctx.lineTo(W + 10, y); ctx.stroke(); }
+  const k = PORTRAIT ? 1.6 : 1.3, y = shelfY[1];
+  const items = PORTRAIT ? [[260, 'lemon'], [540, 'jar'], [820, 'leaf']] : [[620, 'lemon'], [960, 'jar'], [1300, 'leaf']];
+  items.forEach(([x, kind], i) => {
+    const pop = spring(t - sh.t0 - .08 - i * .12, 16, 8);
+    ctx.save(); ctx.translate(x, y); ctx.scale(1, pop); ctx.translate(-x, -y);
+    if (kind === 'lemon') { ctx.fillStyle = PAL.lemon; ctx.strokeStyle = PAL.ink; ctx.lineWidth = 7; ctx.beginPath(); ctx.ellipse(x, y - 45 * k, 62 * k, 45 * k, 0, 0, 7); ctx.fill(); ctx.stroke(); }
+    if (kind === 'jar') mustardJar(x, y - 62 * k, k, false);
+    if (kind === 'leaf') { ctx.fillStyle = PAL.leaf; ctx.strokeStyle = PAL.ink; ctx.lineWidth = 7; ctx.beginPath(); ctx.moveTo(x - 70 * k, y - 6); ctx.quadraticCurveTo(x - 10 * k, y - 90 * k, x + 70 * k, y - 20 * k); ctx.quadraticCurveTo(x, y + 4, x - 70 * k, y - 6); ctx.fill(); ctx.stroke(); }
+    ctx.restore();
+  });
+  if (sh.id === 'inside2') { // the joke escalates: a tiny sticky note from the fridge itself
+    const u = spring(t - sh.t0 - .45, 14, 7);
+    ctx.save(); ctx.translate(PORTRAIT ? 540 : 960, PORTRAIT ? 1450 : 915); ctx.rotate(-.06); ctx.scale(u, u);
+    ctx.fillStyle = '#FFF59A'; ctx.fillRect(-170, -70, 340, 140); ctx.strokeStyle = PAL.ink; ctx.lineWidth = 5; ctx.strokeRect(-170, -70, 340, 140); ctx.restore();
+    if (u > .5) letters(ctx, 'STOP.', PORTRAIT ? 540 : 960, (PORTRAIT ? 1450 : 915) - 32, 64, { align: 'center', lw: 8, color: PAL.ink, seed: 9 });
+  }
+}
+function timeCard(t, sh) {
+  ctx.fillStyle = PAL.card; ctx.fillRect(0, 0, W, H);
+  const sh2 = Math.sin((t - sh.t0) * 60) * 6 * Math.exp(-5 * (t - sh.t0));
+  ctx.save(); ctx.translate(W / 2 + sh2, H / 2); ctx.rotate(-.04);
+  const cap = PORTRAIT ? 120 : 130;
+  letters(ctx, '4 MINUTES', 0, -cap * 1.15, cap, { align: 'center', lw: cap * .14, color: PAL.ink, seed: 3 });
+  letters(ctx, 'LATER', 0, cap * .25, cap, { align: 'center', lw: cap * .14, color: PAL.ink, seed: 5 });
+  ctx.restore();
+}
+function punch(text, t, sh) { // punch caption: heavy white stroke-letters, dark outline, pop-in, one line
+  if (!text) return;
+  const dt = t - sh.t0 - .05; if (dt < 0) return;
+  const sc = 1 + .28 * Math.exp(-14 * dt) * Math.cos(10 * dt), cap = PORTRAIT ? 88 : 84;
+  const low = sh.c === 'face' || sh.c === 'eyes';
+  const y = low ? (PORTRAIT ? 1400 : 880) : (PORTRAIT ? 300 : 120);
+  const maxW = PORTRAIT ? 880 : 1500, lines = []; let cur = '';
+  for (const w of text.split(' ')) { const tryL = cur ? cur + ' ' + w : w; if (cur && textWidth(tryL, cap) > maxW) { lines.push(cur); cur = w; } else cur = tryL; }
+  lines.push(cur);
+  ctx.save(); ctx.translate(W / 2, y + cap / 2); ctx.scale(sc, sc); ctx.translate(-W / 2, -(y + cap / 2));
+  lines.forEach((ln, i) => letters(ctx, ln, W / 2, y + i * cap * 1.45, cap, { align: 'center', lw: cap * .16, color: PAL.white, outline: { lw: cap * .09, color: PAL.ink }, shadow: { dx: 0, dy: cap * .09, color: 'rgba(0,0,0,.35)' }, seed: 70 + i, wob: .015, tilt: .03 }));
+  ctx.restore();
+}
+boot({
+  duration: DUR, fps: 30, extra: { shots: SHOTS },
+  render(t) {
+    const sh = shotAt(SHOTS, t);
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    if (sh.c === 'pov') inside(t, sh);
+    else if (sh.c === 'card') timeCard(t, sh);
+    else {
+      const cam = camFor(sh, t);
+      ctx.save(); ctx.translate(W / 2, H / 2); ctx.scale(cam.z, cam.z); ctx.translate(-cam.c[0], -cam.c[1]);
+      room(t); fridge(t); character(t, sh); ctx.restore();
+      // gentle vignette
+      const vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * .35, W / 2, H / 2, Math.max(W, H) * .75); vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(10,6,20,.45)'); ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+    }
+    punch(sh.cap, t, sh);
+  },
+  events: [
+    { t: 0.05, sfx: 'night-room-tone', gain: -26 }, { t: 0.5, sfx: 'cartoon-shrug-pop', gain: -14 },
+    { t: 1.45, sfx: 'sock-steps-x4', gain: -18 }, { t: 2.6, sfx: 'whoosh-push-in', gain: -12 }, { t: 2.75, sfx: 'fridge-door-open', gain: -10 },
+    { t: 2.8, sfx: 'fridge-hum-loop', gain: -24 }, { t: 3.6, sfx: 'hard-cut-tick', gain: -14 }, { t: 4.6, sfx: 'silence-dropout', gain: 0 },
+    { t: 5.6, sfx: 'fridge-door-thud', gain: -10 }, { t: 5.62, sfx: 'whoosh-pull-out', gain: -14 }, { t: 6.4, sfx: 'deep-boom-hit', gain: -8 },
+    { t: 7.4, sfx: 'whoosh-push-in', gain: -12 }, { t: 7.55, sfx: 'fridge-door-open', gain: -10 }, { t: 9.05, sfx: 'paper-slap', gain: -12 },
+    { t: 9.6, sfx: 'tension-sting-short', gain: -14 }, { t: 10.9, sfx: 'whoosh-pull-out', gain: -14 }, { t: 11.2, sfx: 'spoon-clink', gain: -12 },
+  ],
+});
+
+</script>
+</body>
+</html>
